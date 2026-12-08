@@ -50,8 +50,6 @@ kyro/
 ├── tests/                 # Test runner mandiri dan unit/integrasi test
 ├── .env.example           # Templat variabel environment
 ├── composer.json          # Metadata paket dan autoload PSR-4
-├── DESIGN.md              # Dokumentasi sistem desain dan token CSS 3 lapis
-├── PRODUCT.md             # Ringkasan tujuan produk dan permukaan antarmuka
 └── kyro                   # CLI entrypoint
 ```
 
