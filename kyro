@@ -1,475 +1,402 @@
 #!/usr/bin/env php
 <?php
 
-if (!file_exists(__DIR__ . '/vendor/autoload.php')) {
-    echo "\n\033[31m[Error] Berkas 'vendor/autoload.php' tidak ditemukan!\033[0m\n";
-    echo "Jalankan perintah berikut terlebih dahulu:\n";
-    echo "  \033[32mcomposer install\033[0m atau \033[32mcomposer dump-autoload\033[0m\n\n";
-    exit(1);
+declare(strict_types=1);
+
+$baseDir = __DIR__;
+
+if (is_file($baseDir . '/vendor/autoload.php')) {
+    require_once $baseDir . '/vendor/autoload.php';
+} else {
+    require_once $baseDir . '/core/Autoloader.php';
+    \Core\Autoloader::register($baseDir);
 }
 
-require __DIR__ . '/vendor/autoload.php';
-
 use Core\App;
+use Core\Autoloader;
 use Core\Config;
 use Core\Database;
-use Core\Env;
+use Core\Database\Migrator;
+use Core\Queue;
 use Core\Router;
 
-// Bootstrap application for CLI
-Env::load();
-Config::load();
+$app = new App($baseDir);
 
-$app = App::getInstance();
-
-// Helpers for CLI styling
 class Console {
     public static function info(string $text): void {
         echo "\033[36m{$text}\033[0m\n";
     }
 
     public static function success(string $text): void {
-        echo "\033[32m✔ {$text}\033[0m\n";
+        echo "\033[32m[OK] {$text}\033[0m\n";
     }
 
     public static function error(string $text): void {
-        echo "\033[31m✖ {$text}\033[0m\n";
+        fwrite(STDERR, "\033[31m[ERR] {$text}\033[0m\n");
     }
 
     public static function warn(string $text): void {
-        echo "\033[33m! {$text}\033[0m\n";
+        echo "\033[33m[WARN] {$text}\033[0m\n";
     }
 
-    public static function banner(): void {
-        echo "\033[35m";
-        echo "   _  ______   ______   ____  \n";
-        echo "  | |/ / \ \ / /  _ \ / __ \ \n";
-        echo "  | ' /   \ V /| |_) | |  | |\n";
-        echo "  |  <     | | |  _ <| |  | |\n";
-        echo "  |_|\_\   |_| |_| \_\\____/ \n";
-        echo "\033[0m";
-        echo "\033[1;30m  Kyro Framework CLI - v1.0.0 (PHP " . PHP_VERSION . ")\033[0m\n\n";
+    public static function banner(string $version): void {
+        echo "\033[1;37m  Kyro Framework CLI v{$version}\033[0m \033[90m(PHP " . PHP_VERSION . ")\033[0m\n\n";
     }
 }
 
 $command = $argv[1] ?? 'help';
+$args = array_slice($argv, 2);
+
+$clearFile = static function (string $path, string $label): void {
+    if (is_file($path)) {
+        @unlink($path);
+        Console::success("{$label} cleared.");
+    } else {
+        Console::info("{$label} not cached.");
+    }
+};
+
+$generateStub = static function (string $targetFile, string $content, string $label): void {
+    $dir = dirname($targetFile);
+    if (!is_dir($dir)) {
+        mkdir($dir, 0755, true);
+    }
+    if (is_file($targetFile)) {
+        Console::warn("{$label} already exists.");
+        return;
+    }
+    file_put_contents($targetFile, $content);
+    Console::success("{$label} created: {$targetFile}");
+};
 
 switch ($command) {
     case 'serve':
         $host = '127.0.0.1';
         $port = '8000';
-
-        foreach ($argv as $arg) {
+        foreach ($args as $arg) {
             if (str_starts_with($arg, '--port=')) {
                 $port = substr($arg, 7);
-            }
-            if (str_starts_with($arg, '--host=')) {
+            } elseif (str_starts_with($arg, '--host=')) {
                 $host = substr($arg, 7);
             }
         }
-
-        Console::banner();
-        Console::info("Kyro development server dimulai di: \033[1;34mhttp://{$host}:{$port}\033[0m");
-        Console::warn("Tekan Ctrl+C untuk menghentikan server.");
-        passthru("php -S {$host}:{$port} -t public");
+        Console::banner($app->version);
+        Console::info("Serving Kyro on http://{$host}:{$port}");
+        Console::warn("Press Ctrl+C to stop.");
+        passthru(escapeshellcmd(PHP_BINARY) . ' -S ' . escapeshellarg("{$host}:{$port}") . ' -t ' . escapeshellarg($baseDir . '/public'));
         break;
 
     case 'route:list':
-        Console::banner();
-
-        // Load all routes
-        $baseDir = __DIR__;
-        if (file_exists($baseDir . '/routes/web.php')) {
-            require_once $baseDir . '/routes/web.php';
-        }
-        if (file_exists($baseDir . '/routes/api.php')) {
-            Router::group(['prefix' => '/api'], function () use ($baseDir) {
-                require_once $baseDir . '/routes/api.php';
-            });
-        }
-
+        Console::banner($app->version);
+        $app->loadRoutes(true);
         $routes = Router::getRoutes();
 
-        echo str_repeat("─", 80) . "\n";
-        printf("\033[1m%-10s %-25s %-30s %-12s\033[0m\n", "Method", "URI", "Action", "Middleware");
-        echo str_repeat("─", 80) . "\n";
+        echo str_repeat('-', 90) . "\n";
+        printf("\033[1m%-12s %-28s %-32s %-15s\033[0m\n", 'Methods', 'URI', 'Action', 'Middleware');
+        echo str_repeat('-', 90) . "\n";
 
         foreach ($routes as $route) {
-            $methods = implode('|', $route->getMethods());
-            $uri = $route->getUri();
+            $methods = implode('|', array_diff($route->getMethods(), ['HEAD']));
             $action = $route->getAction();
+            $actionName = is_callable($action)
+                ? 'Closure'
+                : (is_array($action) ? basename(str_replace('\\', '/', $action[0])) . '@' . $action[1] : (string)$action);
+            $mw = implode(', ', array_map(fn ($m) => basename(str_replace('\\', '/', (string)$m)), $route->getMiddlewares())) ?: '-';
 
-            if (is_callable($action)) {
-                $actionName = 'Closure';
-            } elseif (is_array($action)) {
-                $actionName = basename(str_replace('\\', '/', $action[0])) . '@' . $action[1];
-            } else {
-                $actionName = (string)$action;
-            }
-
-            $middlewares = implode(', ', array_map(function ($m) {
-                return basename(str_replace('\\', '/', $m));
-            }, $route->getMiddlewares())) ?: '-';
-
-            $colorMethod = match (true) {
-                str_contains($methods, 'GET') => "\033[32m",
-                str_contains($methods, 'POST') => "\033[33m",
-                str_contains($methods, 'DELETE') => "\033[31m",
-                default => "\033[36m"
-            };
-
-            printf("{$colorMethod}%-10s\033[0m %-25s %-30s %-12s\n", $methods, $uri, substr($actionName, 0, 29), $middlewares);
+            printf("%-12s %-28s %-32s %-15s\n", $methods, $route->getUri(), substr($actionName, 0, 31), $mw);
         }
-
-        echo str_repeat("─", 80) . "\n\n";
+        echo str_repeat('-', 90) . "\n\n";
         break;
 
-    case 'make:controller':
-        $name = $argv[2] ?? null;
-        if (!$name) {
-            Console::error("Harap tentukan nama controller. Contoh: php kyro make:controller UserController");
-            exit(1);
-        }
-
-        $name = str_replace('.php', '', $name);
-        $isResource = in_array('--resource', $argv);
-        $dir = __DIR__ . '/app/Controllers';
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
-
-        $file = "{$dir}/{$name}.php";
-        if (file_exists($file)) {
-            Console::warn("Controller [{$name}] sudah ada.");
-            exit(0);
-        }
-
-        if ($isResource) {
-            $content = "<?php
-
-namespace App\Controllers;
-
-use Core\Controller;
-use Core\Request;
-use Core\Response;
-
-class {$name} extends Controller {
-    public function index(): Response {
-        return \$this->json(['message' => 'Daftar resource {$name}']);
-    }
-
-    public function show(\$id): Response {
-        return \$this->json(['message' => 'Detail resource ID: ' . \$id]);
-    }
-
-    public function store(): Response {
-        \$data = \$this->validate([
-            // 'title' => 'required|min:3',
-        ]);
-        return \$this->json(['message' => 'Resource berhasil dibuat', 'data' => \$data], 201);
-    }
-
-    public function update(\$id): Response {
-        return \$this->json(['message' => 'Resource ID ' . \$id . ' diperbarui']);
-    }
-
-    public function destroy(\$id): Response {
-        return \$this->json(['message' => 'Resource ID ' . \$id . ' dihapus']);
-    }
-}
-";
-        } else {
-            $content = "<?php
-
-namespace App\Controllers;
-
-use Core\Controller;
-use Core\Request;
-use Core\Response;
-
-class {$name} extends Controller {
-    public function index() {
-        return \$this->view('home', [
-            'title' => '{$name} berhasil dimuat!'
-        ]);
-    }
-}
-";
-        }
-
-        file_put_contents($file, $content);
-        Console::success("Controller [app/Controllers/{$name}.php] berhasil dibuat.");
+    case 'config:cache':
+        Config::reset();
+        Config::load($baseDir);
+        $target = $baseDir . '/storage/cache/config.php';
+        Config::writeCache($target)
+            ? Console::success('Configuration cached cleanly.')
+            : Console::error('Failed to write config cache.');
         break;
 
-    case 'make:model':
-        $name = $argv[2] ?? null;
-        if (!$name) {
-            Console::error("Harap tentukan nama model. Contoh: php kyro make:model Product");
-            exit(1);
-        }
-
-        $name = str_replace('.php', '', $name);
-        $withMigration = in_array('-m', $argv) || in_array('--migration', $argv);
-
-        $dir = __DIR__ . '/app/Models';
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
-
-        $file = "{$dir}/{$name}.php";
-        if (file_exists($file)) {
-            Console::warn("Model [{$name}] sudah ada.");
-        } else {
-            $tableName = strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $name)) . 's';
-            $content = "<?php
-
-namespace App\Models;
-
-use Core\Model;
-
-class {$name} extends Model {
-    protected ?string \$table = '{$tableName}';
-
-    protected array \$fillable = [
-        // 'name', 'status'
-    ];
-
-    protected array \$guarded = [
-        'id'
-    ];
-}
-";
-            file_put_contents($file, $content);
-            Console::success("Model [app/Models/{$name}.php] berhasil dibuat.");
-        }
-
-        if ($withMigration) {
-            $tableName = strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $name)) . 's';
-            $timestamp = date('Y_m_d_His');
-            $migName = "Create{$name}sTable";
-            $migFile = __DIR__ . "/database/migrations/{$timestamp}_create_{$tableName}_table.php";
-
-            $migContent = "<?php
-
-use Core\Migration;
-
-class {$migName} extends Migration {
-    public function up(): void {
-        \$sql = \"CREATE TABLE IF NOT EXISTS {$tableName} (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;\";
-
-        \$this->execute(\$sql);
-    }
-
-    public function down(): void {
-        \$this->dropTableIfExists('{$tableName}');
-    }
-}
-";
-            $migDir = dirname($migFile);
-            if (!is_dir($migDir)) {
-                mkdir($migDir, 0755, true);
-            }
-            file_put_contents($migFile, $migContent);
-            Console::success("Migration [" . basename($migFile) . "] berhasil dibuat.");
-        }
+    case 'config:clear':
+        $clearFile($baseDir . '/storage/cache/config.php', 'Config cache');
         break;
 
-    case 'make:middleware':
-        $name = $argv[2] ?? null;
-        if (!$name) {
-            Console::error("Harap tentukan nama middleware. Contoh: php kyro make:middleware AuthMiddleware");
-            exit(1);
-        }
-
-        $name = str_replace('.php', '', $name);
-        $dir = __DIR__ . '/app/Middlewares';
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
-
-        $file = "{$dir}/{$name}.php";
-        if (file_exists($file)) {
-            Console::warn("Middleware [{$name}] sudah ada.");
-            exit(0);
-        }
-
-        $content = "<?php
-
-namespace App\Middlewares;
-
-use Closure;
-use Core\Middleware;
-use Core\Request;
-use Core\Response;
-
-class {$name} implements Middleware {
-    public function handle(Request \$request, Closure \$next) {
-        // Logika middleware sebelum request dieksekusi
-
-        \$response = \$next(\$request);
-
-        // Logika middleware setelah response diperoleh
-        return \$response;
-    }
-}
-";
-        file_put_contents($file, $content);
-        Console::success("Middleware [app/Middlewares/{$name}.php] berhasil dibuat.");
+    case 'route:cache':
+        Router::reset();
+        $app->loadRoutes(true);
+        $target = $baseDir . '/storage/cache/routes.php';
+        Router::writeCache($target)
+            ? Console::success('Routes cached cleanly.')
+            : Console::error('Failed to write route cache.');
         break;
 
-    case 'make:migration':
-        $name = $argv[2] ?? null;
-        if (!$name) {
-            Console::error("Harap tentukan nama migrasi. Contoh: php kyro make:migration create_products_table");
-            exit(1);
-        }
-
-        $timestamp = date('Y_m_d_His');
-        $className = str_replace(' ', '', ucwords(str_replace('_', ' ', $name)));
-        $fileName = "{$timestamp}_{$name}.php";
-        $migDir = __DIR__ . '/database/migrations';
-        if (!is_dir($migDir)) {
-            mkdir($migDir, 0755, true);
-        }
-
-        $file = "{$migDir}/{$fileName}";
-        $content = "<?php
-
-use Core\Migration;
-
-class {$className} extends Migration {
-    public function up(): void {
-        // \$sql = \"CREATE TABLE ...\";
-        // \$this->execute(\$sql);
-    }
-
-    public function down(): void {
-        // \$this->dropTableIfExists('table_name');
-    }
-}
-";
-        file_put_contents($file, $content);
-        Console::success("Migration [database/migrations/{$fileName}] berhasil dibuat.");
+    case 'route:clear':
+        $clearFile($baseDir . '/storage/cache/routes.php', 'Route cache');
         break;
 
-    case 'migrate':
-        Console::banner();
-        Console::info("Menjalankan migrasi database...");
+    case 'optimize':
+        Config::reset();
+        Config::load($baseDir);
+        Config::writeCache($baseDir . '/storage/cache/config.php');
 
-        // Auto-create database if not exists (MySQL)
-        $defaultConn = Config::get('database.default', 'mysql');
-        $connConfig = Config::get("database.connections.{$defaultConn}");
+        Router::reset();
+        $app->loadRoutes(true);
+        Router::writeCache($baseDir . '/storage/cache/routes.php');
 
-        if (($connConfig['driver'] ?? '') === 'mysql') {
-            try {
-                Database::connect();
-            } catch (\Throwable $e) {
-                if (str_contains($e->getMessage(), '1049') || str_contains($e->getMessage(), 'Unknown database')) {
-                    $dbName = $connConfig['database'] ?? 'kyro';
-                    Console::warn("Database '{$dbName}' belum ada di MySQL.");
-                    Console::info("Sedang membuat database '{$dbName}' secara otomatis...");
-                    try {
-                        Database::createDatabaseIfNotExists();
-                        Console::success("Database '{$dbName}' berhasil dibuat!");
-                    } catch (\Throwable $createErr) {
-                        Console::error("Gagal membuat database: " . $createErr->getMessage());
-                        exit(1);
-                    }
-                } else {
-                    Console::error("Gagal menghubungkan ke database: " . $e->getMessage());
-                    exit(1);
-                }
-            }
-        }
+        $classCount = Autoloader::generateClassMap($baseDir, $baseDir . '/storage/cache/classmap.php');
+        Console::success("Optimized config, routes, and classmap ({$classCount} classes).");
+        break;
 
-        $migDir = __DIR__ . '/database/migrations';
-        if (!is_dir($migDir)) {
-            Console::warn("Tidak ada folder database/migrations.");
-            exit(0);
-        }
-
-        $files = glob("{$migDir}/*.php");
-        if (empty($files)) {
-            Console::warn("Tidak ada file migrasi yang ditemukan.");
-            exit(0);
-        }
-
-        try {
-            foreach ($files as $file) {
-                require_once $file;
-                $basename = basename($file, '.php');
-                $parts = explode('_', $basename);
-                // remove timestamp part (first 4 parts: Y, m, d, His)
-                $nameParts = array_slice($parts, 4);
-                $className = str_replace(' ', '', ucwords(implode(' ', $nameParts)));
-
-                if (!class_exists($className)) {
-                    // Fallback search classes in file
-                    $classes = get_declared_classes();
-                    $className = end($classes);
-                }
-
-                if (class_exists($className)) {
-                    $mig = new $className();
-                    $mig->up();
-                    Console::success("Migrated: " . basename($file));
-                }
-            }
-            Console::success("Semua migrasi berhasil dijalankan!");
-        } catch (\Throwable $e) {
-            Console::error("Migrasi gagal: " . $e->getMessage());
-            exit(1);
-        }
+    case 'optimize:clear':
+        $clearFile($baseDir . '/storage/cache/config.php', 'Config cache');
+        $clearFile($baseDir . '/storage/cache/routes.php', 'Route cache');
+        $clearFile($baseDir . '/storage/cache/classmap.php', 'Classmap cache');
         break;
 
     case 'key:generate':
         $key = 'base64:' . base64_encode(random_bytes(32));
-        $envFile = __DIR__ . '/.env';
-
-        if (file_exists($envFile)) {
-            $content = file_get_contents($envFile);
-            if (preg_match('/^APP_KEY=.*/m', $content)) {
-                $content = preg_replace('/^APP_KEY=.*/m', "APP_KEY={$key}", $content);
-            } else {
-                $content .= "\nAPP_KEY={$key}\n";
-            }
+        $envFile = $baseDir . '/.env';
+        if (is_file($envFile)) {
+            $content = (string)file_get_contents($envFile);
+            $content = preg_match('/^APP_KEY=.*/m', $content)
+                ? (string)preg_replace('/^APP_KEY=.*/m', "APP_KEY={$key}", $content)
+                : $content . "\nAPP_KEY={$key}\n";
             file_put_contents($envFile, $content);
-            Console::success("Application key [{$key}] berhasil dibuat dan disimpan ke .env");
+            Console::success("APP_KEY updated in .env [{$key}]");
         } else {
-            Console::warn("File .env tidak ditemukan. Kunci Anda: {$key}");
+            Console::warn(".env not found. Generated key: {$key}");
         }
+        break;
+
+    case 'migrate':
+        Console::banner($app->version);
+        if (Database::driver() === 'mysql') {
+            try {
+                Database::connect();
+            } catch (\Throwable $e) {
+                if (str_contains($e->getMessage(), '1049') || str_contains($e->getMessage(), 'Unknown database')) {
+                    Database::createDatabaseIfNotExists();
+                    Console::info('MySQL database created automatically.');
+                } else {
+                    throw $e;
+                }
+            }
+        }
+        $migrated = (new Migrator($baseDir . '/database/migrations'))->run();
+        if (empty($migrated)) {
+            Console::info('Nothing to migrate.');
+        } else {
+            foreach ($migrated as $name) {
+                Console::success("Migrated: {$name}");
+            }
+        }
+        break;
+
+    case 'migrate:rollback':
+        $steps = 1;
+        foreach ($args as $arg) {
+            if (str_starts_with($arg, '--step=')) {
+                $steps = max(1, (int)substr($arg, 7));
+            }
+        }
+        $rolled = (new Migrator($baseDir . '/database/migrations'))->rollback($steps);
+        empty($rolled) ? Console::info('Nothing to rollback.') : array_map(fn ($n) => Console::success("Rolled back: {$n}"), $rolled);
+        break;
+
+    case 'migrate:reset':
+        $rolled = (new Migrator($baseDir . '/database/migrations'))->reset();
+        empty($rolled) ? Console::info('Nothing to reset.') : array_map(fn ($n) => Console::success("Reset: {$n}"), $rolled);
+        break;
+
+    case 'migrate:fresh':
+        $migrator = new Migrator($baseDir . '/database/migrations');
+        $migrator->reset();
+        $ran = $migrator->run();
+        foreach ($ran as $name) {
+            Console::success("Migrated: {$name}");
+        }
+        if (in_array('--seed', $args, true) && class_exists('Database\\Seeders\\DatabaseSeeder')) {
+            (new \Database\Seeders\DatabaseSeeder())->run();
+            Console::success('Database seeded.');
+        }
+        break;
+
+    case 'migrate:status':
+        $rows = (new Migrator($baseDir . '/database/migrations'))->status();
+        foreach ($rows as $row) {
+            $state = $row['ran'] ? "\033[32mRan (Batch {$row['batch']})\033[0m" : "\033[33mPending\033[0m";
+            printf("%-50s %s\n", $row['migration'], $state);
+        }
+        break;
+
+    case 'db:seed':
+        $class = 'Database\\Seeders\\DatabaseSeeder';
+        foreach ($args as $arg) {
+            if (str_starts_with($arg, '--class=')) {
+                $class = substr($arg, 8);
+            }
+        }
+        $file = $baseDir . '/database/seeders/' . basename(str_replace('\\', '/', $class)) . '.php';
+        if (is_file($file)) {
+            require_once $file;
+        }
+        if (!class_exists($class)) {
+            Console::error("Seeder [{$class}] not found.");
+            exit(1);
+        }
+        (new $class())->run();
+        Console::success("Seeded: {$class}");
+        break;
+
+    case 'make:controller':
+        $name = $args[0] ?? null;
+        if (!$name) {
+            Console::error('Usage: php kyro make:controller UserController [--resource]');
+            exit(1);
+        }
+        $name = str_replace('.php', '', $name);
+        $isResource = in_array('--resource', $args, true) || in_array('--api', $args, true);
+        $methods = $isResource
+            ? "    public function index(): Response { return \$this->json([]); }\n    public function show(string \$id): Response { return \$this->json(['id' => \$id]); }\n    public function store(): Response { return \$this->json([], 201); }\n    public function update(string \$id): Response { return \$this->json(['id' => \$id]); }\n    public function destroy(string \$id): Response { return \$this->noContent(); }\n"
+            : "    public function index(): Response {\n        return \$this->view('home', ['title' => '{$name}']);\n    }\n";
+
+        $code = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\Controllers;\n\nuse Core\\Controller;\nuse Core\\Response;\n\nclass {$name} extends Controller {\n{$methods}}\n";
+        $generateStub("{$baseDir}/app/Controllers/{$name}.php", $code, "Controller [{$name}]");
+        break;
+
+    case 'make:model':
+        $name = $args[0] ?? null;
+        if (!$name) {
+            Console::error('Usage: php kyro make:model Product [-m]');
+            exit(1);
+        }
+        $name = str_replace('.php', '', $name);
+        $table = strtolower((string)preg_replace('/(?<!^)[A-Z]/', '_$0', $name)) . 's';
+        $code = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\Models;\n\nuse Core\\Model;\n\nclass {$name} extends Model {\n    protected ?string \$table = '{$table}';\n    protected array \$fillable = [];\n    protected array \$guarded = ['id'];\n}\n";
+        $generateStub("{$baseDir}/app/Models/{$name}.php", $code, "Model [{$name}]");
+
+        if (in_array('-m', $args, true) || in_array('--migration', $args, true)) {
+            $ts = date('Y_m_d_His');
+            $migClass = "Create{$name}sTable";
+            $migCode = "<?php\n\ndeclare(strict_types=1);\n\nuse Core\\Database\\Blueprint;\nuse Core\\Database\\Schema;\nuse Core\\Migration;\n\nclass {$migClass} extends Migration {\n    public function up(): void {\n        Schema::create('{$table}', function (Blueprint \$table): void {\n            \$table->id();\n            \$table->timestamps();\n        });\n    }\n    public function down(): void {\n        \$this->dropTableIfExists('{$table}');\n    }\n}\n";
+            $generateStub("{$baseDir}/database/migrations/{$ts}_create_{$table}_table.php", $migCode, "Migration [{$migClass}]");
+        }
+        break;
+
+    case 'make:middleware':
+        $name = $args[0] ?? null;
+        if (!$name) {
+            Console::error('Usage: php kyro make:middleware AuditMiddleware');
+            exit(1);
+        }
+        $name = str_replace('.php', '', $name);
+        $code = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\Middlewares;\n\nuse Closure;\nuse Core\\Middleware;\nuse Core\\Request;\n\nclass {$name} implements Middleware {\n    public function handle(Request \$request, Closure \$next) {\n        return \$next(\$request);\n    }\n}\n";
+        $generateStub("{$baseDir}/app/Middlewares/{$name}.php", $code, "Middleware [{$name}]");
+        break;
+
+    case 'make:migration':
+        $name = $args[0] ?? null;
+        if (!$name) {
+            Console::error('Usage: php kyro make:migration create_orders_table');
+            exit(1);
+        }
+        $ts = date('Y_m_d_His');
+        $class = str_replace(' ', '', ucwords(str_replace('_', ' ', $name)));
+        $code = "<?php\n\ndeclare(strict_types=1);\n\nuse Core\\Database\\Blueprint;\nuse Core\\Database\\Schema;\nuse Core\\Migration;\n\nclass {$class} extends Migration {\n    public function up(): void {\n    }\n    public function down(): void {\n    }\n}\n";
+        $generateStub("{$baseDir}/database/migrations/{$ts}_{$name}.php", $code, "Migration [{$class}]");
+        break;
+
+    case 'make:job':
+        $name = $args[0] ?? null;
+        if (!$name) {
+            Console::error('Usage: php kyro make:job SendWelcomeEmail');
+            exit(1);
+        }
+        $name = str_replace('.php', '', $name);
+        $code = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\Jobs;\n\nuse Core\\Job;\n\nclass {$name} extends Job {\n    public function handle(array \$payload): void {\n    }\n}\n";
+        $generateStub("{$baseDir}/app/Jobs/{$name}.php", $code, "Job [{$name}]");
         break;
 
     case 'make:view':
-        $name = $argv[2] ?? 'index';
-        $file = __DIR__ . "/app/Views/{$name}.php";
-        $dir = dirname($file);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
-
-        file_put_contents($file, "<h1><?= \$title ?? '{$name}' ?></h1>\n<p>Halaman view Kyro Framework.</p>");
-        Console::success("View [app/Views/{$name}.php] berhasil dibuat.");
+        $name = $args[0] ?? 'index';
+        $code = "<h1><?= e(\$title ?? '{$name}') ?></h1>\n<p>Halaman view Kyro Framework.</p>\n";
+        $generateStub("{$baseDir}/app/Views/{$name}.php", $code, "View [{$name}]");
         break;
+
+    case 'queue:work':
+        $queueName = 'default';
+        $once = in_array('--once', $args, true);
+        foreach ($args as $arg) {
+            if (str_starts_with($arg, '--queue=')) {
+                $queueName = substr($arg, 8);
+            }
+        }
+        Console::info("Working queue [{$queueName}]...");
+        do {
+            $didWork = Queue::workOnce($queueName);
+            if ($once) {
+                break;
+            }
+            if (!$didWork) {
+                sleep(1);
+            }
+        } while (true);
+        break;
+
+    case 'health':
+        Console::banner($app->version);
+        $dbOk = Database::ping();
+        $storageOk = is_writable($baseDir . '/storage');
+        echo "Database (" . Database::driver() . "): " . ($dbOk ? "\033[32mconnected\033[0m" : "\033[33mstandby\033[0m") . "\n";
+        echo "Storage writable: " . ($storageOk ? "\033[32myes\033[0m" : "\033[31mno\033[0m") . "\n";
+        echo "OPcache enabled: " . ((function_exists('opcache_get_status') && @opcache_get_status(false)) ? "\033[32myes\033[0m" : "\033[33mno\033[0m") . "\n";
+        break;
+
+    case 'test':
+        $filter = $args[0] ?? null;
+        $extFlags = [];
+        if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+            $extDir = ini_get('extension_dir') ?: '/usr/lib/php/modules';
+            if (is_file($extDir . '/pdo_sqlite.so')) {
+                $extFlags[] = '-d extension=pdo_sqlite';
+            }
+        }
+        $cmd = escapeshellcmd(PHP_BINARY) . ' ' . implode(' ', $extFlags) . ' ' . escapeshellarg($baseDir . '/tests/run.php');
+        if ($filter !== null) {
+            $cmd .= ' ' . escapeshellarg($filter);
+        }
+        passthru($cmd, $exitCode);
+        exit($exitCode);
 
     case 'help':
     default:
-        Console::banner();
-        echo "Penggunaan:\n";
-        echo "  php kyro <command> [arguments] [options]\n\n";
-        echo "Daftar Perintah Tersedia:\n";
-        printf("  \033[32m%-22s\033[0m %s\n", "serve", "Menjalankan local development server Kyro");
-        printf("  \033[32m%-22s\033[0m %s\n", "route:list", "Menampilkan daftar seluruh route yang terdaftar");
-        printf("  \033[32m%-22s\033[0m %s\n", "key:generate", "Membuat kunci aplikasi baru dan memperbarui .env");
-        printf("  \033[32m%-22s\033[0m %s\n", "migrate", "Menjalankan seluruh migrasi database");
-        printf("  \033[32m%-22s\033[0m %s\n", "make:controller", "Membuat controller baru (opsi: --resource)");
-        printf("  \033[32m%-22s\033[0m %s\n", "make:model", "Membuat model Active Record baru (opsi: -m)");
-        printf("  \033[32m%-22s\033[0m %s\n", "make:middleware", "Membuat middleware pipeline baru");
-        printf("  \033[32m%-22s\033[0m %s\n", "make:migration", "Membuat file skema migrasi database baru");
-        printf("  \033[32m%-22s\033[0m %s\n", "make:view", "Membuat template view baru di app/Views/");
+        Console::banner($app->version);
+        $commands = [
+            'serve' => 'Run local development server (--host=, --port=)',
+            'route:list' => 'List all registered routes and middleware',
+            'optimize' => 'Compile config, routes, and PSR-4 classmap cache',
+            'optimize:clear' => 'Remove compiled config, route, and classmap caches',
+            'config:cache / :clear' => 'Compile or clear configuration cache',
+            'route:cache / :clear' => 'Compile or clear route table cache',
+            'key:generate' => 'Generate and save secure APP_KEY to .env',
+            'migrate' => 'Run pending database migrations',
+            'migrate:rollback' => 'Rollback last migration batch (--step=N)',
+            'migrate:status' => 'Display migration batch status',
+            'migrate:fresh' => 'Drop/reset and re-run all migrations (--seed)',
+            'db:seed' => 'Run database seeders (--class=)',
+            'make:controller' => 'Create controller (--resource)',
+            'make:model' => 'Create Active Record model (-m)',
+            'make:middleware' => 'Create middleware class',
+            'make:migration' => 'Create Schema migration file',
+            'make:job' => 'Create background Queue job class',
+            'make:view' => 'Create HTML view template',
+            'queue:work' => 'Process background queue jobs (--once, --queue=)',
+            'health' => 'Check runtime, database, and storage readiness',
+            'test' => 'Run automated test suite [optional filter]',
+        ];
+        foreach ($commands as $cmdName => $desc) {
+            printf("  \033[32m%-24s\033[0m %s\n", $cmdName, $desc);
+        }
         echo "\n";
         break;
 }

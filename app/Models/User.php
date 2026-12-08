@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Models;
 
 use Core\Model;
@@ -11,9 +13,14 @@ class User extends Model {
         'name',
         'email',
         'password',
+        'role',
     ];
 
     protected array $guarded = [
         'id',
+    ];
+
+    protected array $hidden = [
+        'password',
     ];
 }

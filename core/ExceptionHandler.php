@@ -1,63 +1,112 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Core;
 
+use Core\Exceptions\HttpException;
+use Core\Exceptions\ValidationException;
+use ErrorException;
 use Throwable;
 
+/**
+ * Converts uncaught exceptions into structured JSON or accessible HTML responses.
+ */
 class ExceptionHandler {
-    public static function register(): void {
-        set_error_handler([self::class, 'handleError']);
-        set_exception_handler([self::class, 'handleException']);
-    }
+    private static bool $registered = false;
 
-    public static function handleError(int $severity, string $message, string $file, int $line): void {
-        if (!(error_reporting() & $severity)) {
+    public static function register(): void {
+        if (self::$registered) {
             return;
         }
-        throw new \ErrorException($message, 0, $severity, $file, $line);
+        set_error_handler([self::class, 'handleError']);
+        set_exception_handler([self::class, 'handleException']);
+        self::$registered = true;
+    }
+
+    public static function handleError(int $severity, string $message, string $file, int $line): bool {
+        if (!(error_reporting() & $severity)) {
+            return false;
+        }
+        throw new ErrorException($message, 0, $severity, $file, $line);
     }
 
     public static function handleException(Throwable $e): void {
-        $debug = Config::get('app.debug', true);
-
         if (php_sapi_name() === 'cli') {
-            echo "\n\033[41;37m Exception: " . $e->getMessage() . " \033[0m\n";
-            echo "In \033[33m" . $e->getFile() . "\033[0m on line \033[32m" . $e->getLine() . "\033[0m\n\n";
-            echo $e->getTraceAsString() . "\n\n";
+            fwrite(STDERR, "\n\033[41;37m Exception: " . $e->getMessage() . " \033[0m\n");
+            fwrite(STDERR, "In \033[33m" . $e->getFile() . "\033[0m on line \033[32m" . $e->getLine() . "\033[0m\n\n");
+            fwrite(STDERR, $e->getTraceAsString() . "\n\n");
             return;
         }
 
-        http_response_code(500);
-
-        if (Request::isJson()) {
-            header('Content-Type: application/json');
-            echo json_encode([
-                'error' => true,
-                'message' => $e->getMessage(),
-                'file' => $debug ? $e->getFile() : null,
-                'line' => $debug ? $e->getLine() : null,
-                'trace' => $debug ? explode("\n", $e->getTraceAsString()) : null,
-            ]);
-            return;
-        }
-
-        if ($debug) {
-            self::renderDebugPage($e);
-        } else {
-            self::renderProductionErrorPage();
-        }
+        $request = Request::capture();
+        self::toResponse($e, $request)->send($request->method() === 'HEAD');
     }
 
-    private static function renderDebugPage(Throwable $e): void {
+    public static function toResponse(Throwable $e, Request $request): Response {
+        if ($e instanceof ValidationException) {
+            if ($request->wantsJson()) {
+                return Response::json([
+                    'message' => 'Validasi gagal.',
+                    'errors' => $e->getErrors(),
+                ], 422);
+            }
+
+            $old = $request->all();
+            unset($old['password'], $old['password_confirmation'], $old['_csrf_token']);
+            Session::flash('errors', $e->getErrors());
+            Session::flash('old', $old);
+            $target = $request->header('Referer') ?? '/';
+            return Response::redirect((string)$target, 302);
+        }
+
+        $statusCode = $e instanceof HttpException ? $e->getStatusCode() : 500;
+        $headers = $e instanceof HttpException ? $e->getHeaders() : [];
+        $debug = (bool)Config::get('app.debug', false);
+
+        if ($statusCode >= 500 && class_exists(Logger::class)) {
+            Logger::error($e->getMessage(), [
+                'exception' => get_class($e),
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+                'request_id' => $request->attribute('request_id'),
+                'uri' => $request->uri(),
+            ]);
+        }
+
+        if ($request->wantsJson()) {
+            $payload = [
+                'error' => true,
+                'message' => ($debug || $statusCode < 500) ? $e->getMessage() : 'Internal Server Error',
+            ];
+            if ($debug) {
+                $payload['exception'] = get_class($e);
+                $payload['file'] = $e->getFile();
+                $payload['line'] = $e->getLine();
+                $payload['trace'] = explode("\n", $e->getTraceAsString());
+            }
+            return Response::json($payload, $statusCode, $headers);
+        }
+
+        $html = $debug
+            ? self::renderDebugHtml($e, $statusCode)
+            : self::renderProductionHtml($statusCode);
+
+        return Response::make($html, $statusCode, array_merge(
+            ['Content-Type' => 'text/html; charset=UTF-8'],
+            $headers
+        ));
+    }
+
+    public static function renderDebugHtml(Throwable $e, int $statusCode = 500): string {
         $file = $e->getFile();
         $line = $e->getLine();
         $lines = [];
 
-        if (file_exists($file) && is_readable($file)) {
-            $fileContent = file($file);
+        if (is_file($file) && is_readable($file)) {
+            $fileContent = file($file) ?: [];
             $start = max(0, $line - 7);
             $end = min(count($fileContent) - 1, $line + 7);
-
             for ($i = $start; $i <= $end; $i++) {
                 $lines[$i + 1] = $fileContent[$i];
             }
@@ -65,246 +114,114 @@ class ExceptionHandler {
 
         $trace = $e->getTrace();
         $message = htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8');
-        $exceptionClass = get_class($e);
+        $exceptionClass = htmlspecialchars(get_class($e), ENT_QUOTES, 'UTF-8');
+        $safeFile = htmlspecialchars($file, ENT_QUOTES, 'UTF-8');
+        $baseFile = htmlspecialchars(basename($file), ENT_QUOTES, 'UTF-8');
 
-        ?>
+        $codeRows = '';
+        foreach ($lines as $num => $content) {
+            $activeClass = $num === $line ? ' is-error-line' : '';
+            $safeLine = htmlspecialchars($content, ENT_QUOTES, 'UTF-8');
+            $codeRows .= "<div class=\"code-row{$activeClass}\"><span class=\"line-no\">{$num}</span><code class=\"line-src\">{$safeLine}</code></div>";
+        }
+
+        $traceRows = '';
+        foreach ($trace as $idx => $t) {
+            $call = htmlspecialchars(($t['class'] ?? '') . ($t['type'] ?? '') . ($t['function'] ?? '') . '()', ENT_QUOTES, 'UTF-8');
+            $loc = isset($t['file'])
+                ? htmlspecialchars((string)$t['file'], ENT_QUOTES, 'UTF-8') . ':' . (int)($t['line'] ?? 0)
+                : '[internal]';
+            $traceRows .= "<li class=\"trace-row\"><span class=\"trace-idx\">#{$idx}</span><div><div class=\"trace-fn\">{$call}</div><div class=\"trace-loc\">{$loc}</div></div></li>";
+        }
+
+        return <<<HTML
 <!DOCTYPE html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Kyro Error: <?= $message ?></title>
-    <style>
-        :root {
-            --bg: #090d16;
-            --surface: #111827;
-            --surface-border: #1f2937;
-            --text-main: #f3f4f6;
-            --text-muted: #9ca3af;
-            --danger: #ef4444;
-            --danger-bg: rgba(239, 68, 68, 0.12);
-            --danger-border: rgba(239, 68, 68, 0.3);
-            --accent: #6366f1;
-            --code-bg: #030712;
-        }
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            background-color: var(--bg);
-            color: var(--text-main);
-            line-height: 1.6;
-            padding: 2rem 1.5rem;
-        }
-        .container { max-width: 1100px; margin: 0 auto; }
-        .badge-header {
-            display: flex;
-            align-items: center;
-            gap: 0.75rem;
-            margin-bottom: 1rem;
-        }
-        .badge {
-            background: var(--danger-bg);
-            border: 1px solid var(--danger-border);
-            color: #f87171;
-            font-size: 0.8rem;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            padding: 0.3rem 0.75rem;
-            border-radius: 9999px;
-        }
-        .framework-name {
-            font-size: 0.85rem;
-            color: var(--text-muted);
-            font-weight: 600;
-        }
-        .header {
-            background: var(--surface);
-            border: 1px solid var(--surface-border);
-            border-left: 5px solid var(--danger);
-            border-radius: 12px;
-            padding: 1.75rem;
-            margin-bottom: 1.75rem;
-            box-shadow: 0 10px 25px -5px rgba(0,0,0,0.4);
-        }
-        h1 {
-            font-size: 1.6rem;
-            font-weight: 700;
-            color: #ffffff;
-            margin-bottom: 0.5rem;
-            word-break: break-word;
-        }
-        .file-location {
-            color: var(--text-muted);
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 0.95rem;
-        }
-        .file-location span { color: #60a5fa; font-weight: bold; }
-        .card {
-            background: var(--surface);
-            border: 1px solid var(--surface-border);
-            border-radius: 12px;
-            margin-bottom: 1.75rem;
-            overflow: hidden;
-        }
-        .card-header {
-            padding: 1rem 1.5rem;
-            border-bottom: 1px solid var(--surface-border);
-            font-weight: 600;
-            font-size: 0.95rem;
-            color: var(--text-main);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            background: rgba(255,255,255,0.02);
-        }
-        .code-view {
-            background: var(--code-bg);
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 0.9rem;
-            padding: 1rem 0;
-            overflow-x: auto;
-        }
-        .code-line {
-            display: flex;
-            padding: 0.15rem 1rem;
-            line-height: 1.5;
-        }
-        .code-line.highlight {
-            background: rgba(239, 68, 68, 0.22);
-            border-left: 3px solid var(--danger);
-        }
-        .line-number {
-            width: 45px;
-            color: #4b5563;
-            text-align: right;
-            padding-right: 1.25rem;
-            user-select: none;
-            flex-shrink: 0;
-        }
-        .highlight .line-number { color: #fca5a5; font-weight: bold; }
-        .line-code {
-            color: #d1d5db;
-            white-space: pre;
-        }
-        .trace-item {
-            padding: 0.85rem 1.5rem;
-            border-bottom: 1px solid var(--surface-border);
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-            font-size: 0.85rem;
-            display: flex;
-            gap: 1rem;
-        }
-        .trace-item:last-child { border-bottom: none; }
-        .trace-num { color: #6b7280; width: 25px; flex-shrink: 0; text-align: right; }
-        .trace-call { color: #38bdf8; font-weight: 600; }
-        .trace-file { color: var(--text-muted); margin-top: 0.2rem; font-size: 0.8rem; }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HTTP {$statusCode} | Kyro Debugger</title>
+<style>
+:root{--bg:#0b0c0e;--surface:#121418;--inset:#090a0c;--border:rgba(255,255,255,.1);--text:#f4f4f5;--muted:#9ca3af;--danger:#f87171;--danger-surface:rgba(248,113,113,.12);--danger-border:rgba(248,113,113,.35);--link:#93c5fd}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.55;padding:24px 16px}
+.wrap{max-width:1040px;margin:0 auto;display:grid;gap:20px}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.summary{padding:20px 24px;border-color:var(--danger-border)}
+.meta-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.status-pill{display:inline-flex;align-items:center;padding:3px 10px;border-radius:6px;font-size:12px;font-weight:600;background:var(--danger-surface);border:1px solid var(--danger-border);color:var(--danger);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.class-name{font-size:13px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+h1{font-size:22px;font-weight:600;letter-spacing:-.02em;margin-bottom:8px;word-break:break-word}
+.location{font-size:13px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.location strong{color:var(--link);font-weight:600}
+.panel-head{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:600}
+.panel-sub{color:var(--muted);font-weight:400;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.code-block{background:var(--inset);padding:10px 0;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.code-row{display:flex;padding:2px 16px;gap:16px}
+.code-row.is-error-line{background:var(--danger-surface);box-shadow:inset 0 0 0 1px var(--danger-border)}
+.line-no{min-width:38px;text-align:right;color:var(--muted);user-select:none}
+.is-error-line .line-no{color:var(--danger);font-weight:700}
+.line-src{white-space:pre;color:var(--text)}
+.trace-list{list-style:none}
+.trace-row{display:flex;gap:14px;padding:12px 16px;border-bottom:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.trace-row:last-child{border-bottom:none}
+.trace-idx{min-width:28px;text-align:right;color:var(--muted)}
+.trace-fn{color:var(--link);font-weight:600;word-break:break-all}
+.trace-loc{color:var(--muted);margin-top:2px;word-break:break-all}
+</style>
 </head>
 <body>
-    <div class="container">
-        <div class="badge-header">
-            <span class="badge"><?= htmlspecialchars($exceptionClass) ?></span>
-            <span class="framework-name">Kyro Framework Debugger</span>
-        </div>
-
-        <div class="header">
-            <h1><?= $message ?></h1>
-            <div class="file-location">
-                di <?= htmlspecialchars($file) ?> pada baris <span><?= $line ?></span>
-            </div>
-        </div>
-
-        <?php if (!empty($lines)): ?>
-        <div class="card">
-            <div class="card-header">
-                <span>Cuplikan Kode</span>
-                <span style="color: var(--text-muted); font-size: 0.8rem;"><?= htmlspecialchars(basename($file)) ?>:<?= $line ?></span>
-            </div>
-            <div class="code-view">
-                <?php foreach ($lines as $num => $content): ?>
-                    <div class="code-line <?= $num === $line ? 'highlight' : '' ?>">
-                        <span class="line-number"><?= $num ?></span>
-                        <span class="line-code"><?= htmlspecialchars($content, ENT_QUOTES, 'UTF-8') ?></span>
-                    </div>
-                <?php endforeach; ?>
-            </div>
-        </div>
-        <?php endif; ?>
-
-        <div class="card">
-            <div class="card-header">Stack Trace</div>
-            <div>
-                <?php foreach ($trace as $idx => $t): ?>
-                    <div class="trace-item">
-                        <span class="trace-num">#<?= $idx ?></span>
-                        <div>
-                            <div class="trace-call">
-                                <?= htmlspecialchars(($t['class'] ?? '') . ($t['type'] ?? '') . ($t['function'] ?? '')) ?>()
-                            </div>
-                            <?php if (isset($t['file'])): ?>
-                                <div class="trace-file"><?= htmlspecialchars($t['file']) ?> : <?= $t['line'] ?? '?' ?></div>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                <?php endforeach; ?>
-            </div>
-        </div>
-    </div>
+<main class="wrap">
+<section class="panel summary">
+<div class="meta-row"><span class="status-pill">HTTP {$statusCode}</span><span class="class-name">{$exceptionClass}</span></div>
+<h1>{$message}</h1>
+<p class="location">{$safeFile} baris <strong>{$line}</strong></p>
+</section>
+<section class="panel">
+<header class="panel-head"><span>Cuplikan Kode</span><span class="panel-sub">{$baseFile}:{$line}</span></header>
+<div class="code-block">{$codeRows}</div>
+</section>
+<section class="panel">
+<header class="panel-head"><span>Stack Trace</span><span class="panel-sub">Urutan Panggilan</span></header>
+<ol class="trace-list">{$traceRows}</ol>
+</section>
+</main>
 </body>
 </html>
-        <?php
+HTML;
     }
 
-    private static function renderProductionErrorPage(): void {
-        ?>
+    public static function renderProductionHtml(int $statusCode = 500): string {
+        $title = $statusCode === 503 ? 'Layanan Sedang Pemeliharaan' : 'Terjadi Kesalahan Server';
+        return <<<HTML
 <!DOCTYPE html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>500 - Server Error</title>
-    <style>
-        body {
-            background-color: #0d1117;
-            color: #c9d1d9;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            height: 100vh;
-            margin: 0;
-            text-align: center;
-        }
-        .box {
-            background: #161b22;
-            border: 1px solid #30363d;
-            border-radius: 12px;
-            padding: 3rem 2.5rem;
-            max-width: 450px;
-        }
-        h1 { font-size: 3.5rem; color: #f85149; margin-bottom: 0.5rem; }
-        p { color: #8b949e; margin-bottom: 1.5rem; }
-        a {
-            display: inline-block;
-            background: #238636;
-            color: white;
-            text-decoration: none;
-            padding: 0.6rem 1.25rem;
-            border-radius: 6px;
-            font-weight: 500;
-        }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{$statusCode} | Kyro Framework</title>
+<style>
+:root{--bg:#f7f7f5;--surface:#ffffff;--border:rgba(17,19,23,.12);--text:#111317;--muted:#525866;--btn-bg:#111317;--btn-fg:#ffffff}
+@media(prefers-color-scheme:dark){:root{--bg:#0b0c0e;--surface:#121418;--border:rgba(255,255,255,.12);--text:#f4f4f5;--muted:#a1a1aa;--btn-bg:#f4f4f5;--btn-fg:#0b0c0e}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+main{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:32px 28px;max-width:440px;width:100%}
+.code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;font-weight:600;color:var(--muted);margin-bottom:8px}
+h1{font-size:22px;font-weight:600;letter-spacing:-.02em;margin-bottom:10px}
+p{color:var(--muted);font-size:15px;line-height:1.55;margin-bottom:20px}
+a{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 18px;border-radius:8px;background:var(--btn-bg);color:var(--btn-fg);text-decoration:none;font-size:14px;font-weight:500}
+a:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+</style>
 </head>
 <body>
-    <div class="box">
-        <h1>500</h1>
-        <h2>Terjadi Kesalahan Server</h2>
-        <p>Maaf, permintaan Anda tidak dapat diproses saat ini. Silakan coba kembali beberapa saat lagi.</p>
-        <a href="/">Kembali ke Beranda</a>
-    </div>
+<main>
+<div class="code">HTTP {$statusCode}</div>
+<h1>{$title}</h1>
+<p>Permintaan Anda belum dapat diproses saat ini. Periksa log server atau coba kembali beberapa saat lagi.</p>
+<a href="/">Kembali ke Beranda</a>
+</main>
 </body>
 </html>
-        <?php
+HTML;
     }
 }

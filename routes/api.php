@@ -1,25 +1,10 @@
 <?php
 
+declare(strict_types=1);
+
+use App\Controllers\ApiController;
 use Core\Router;
-use Core\Request;
-use Core\Response;
 
-// Sample API Routes
-Router::get('/status', function () {
-    return [
-        'status' => 'success',
-        'framework' => 'Kyro',
-        'version' => '1.0.0',
-        'php_version' => PHP_VERSION,
-        'timestamp' => date('Y-m-d H:i:s'),
-    ];
-});
-
-Router::get('/user/{id}', function ($id) {
-    return [
-        'user_id' => (int)$id,
-        'name' => 'Developer Kyro',
-        'email' => 'dev@kyro.local',
-        'message' => "Detail user dengan ID: {$id}",
-    ];
-});
+Router::get('/status', [ApiController::class, 'status'])->name('api.status');
+Router::get('/health', [ApiController::class, 'health'])->name('api.health');
+Router::get('/user/{id:\d+}', [ApiController::class, 'user'])->name('api.user');

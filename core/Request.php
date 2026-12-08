@@ -1,28 +1,36 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Core;
 
-use Core\Exceptions\ValidationException;
-
+/**
+ * Immutable-friendly HTTP request wrapper with lazy JSON body decoding and CIDR proxy trust.
+ */
 class Request {
     private static ?self $instance = null;
     private array $get;
     private array $post;
     private array $files;
     private array $server;
-    private array $json;
-    private ?string $rawBody = null;
+    private ?string $rawBody;
+    private ?array $json = null;
+    private array $attributes = [];
 
-    public function __construct(array $get = [], array $post = [], array $files = [], array $server = []) {
+    private const ALLOWED_METHOD_OVERRIDES = ['PUT', 'PATCH', 'DELETE'];
+
+    public function __construct(
+        array $get = [],
+        array $post = [],
+        array $files = [],
+        array $server = [],
+        ?string $rawBody = null
+    ) {
         $this->get = $get;
         $this->post = $post;
         $this->files = $files;
         $this->server = $server;
-
-        $input = file_get_contents('php://input');
-        $this->rawBody = $input ?: '';
-        $decoded = json_decode($this->rawBody, true);
-        $this->json = is_array($decoded) ? $decoded : [];
+        $this->rawBody = $rawBody;
     }
 
     public static function capture(): self {
@@ -32,19 +40,26 @@ class Request {
         return self::$instance;
     }
 
+    public static function setInstance(?self $request): void {
+        self::$instance = $request;
+    }
+
     public static function instance(): self {
         return self::capture();
     }
 
     public function method(): string {
-        $method = $this->server['REQUEST_METHOD'] ?? 'GET';
+        $method = strtoupper((string)($this->server['REQUEST_METHOD'] ?? 'GET'));
         if ($method === 'POST') {
             $override = $this->post['_method'] ?? $this->server['HTTP_X_HTTP_METHOD_OVERRIDE'] ?? null;
-            if ($override) {
-                return strtoupper((string)$override);
+            if ($override !== null) {
+                $upper = strtoupper((string)$override);
+                if (in_array($upper, self::ALLOWED_METHOD_OVERRIDES, true)) {
+                    return $upper;
+                }
             }
         }
-        return strtoupper($method);
+        return $method;
     }
 
     public function isMethod(string $method): bool {
@@ -52,9 +67,10 @@ class Request {
     }
 
     public function uri(): string {
-        $uri = $this->server['REQUEST_URI'] ?? '/';
+        $uri = (string)($this->server['REQUEST_URI'] ?? '/');
         $path = parse_url($uri, PHP_URL_PATH);
-        return '/' . trim($path ?: '/', '/');
+        $trimmed = trim((string)($path ?: '/'), '/');
+        return $trimmed === '' ? '/' : '/' . $trimmed;
     }
 
     public function url(): string {
@@ -70,13 +86,44 @@ class Request {
     }
 
     public function ip(): string {
-        return $this->server['HTTP_CF_CONNECTING_IP']
-            ?? $this->server['HTTP_X_FORWARDED_FOR']
-            ?? $this->server['REMOTE_ADDR']
-            ?? '127.0.0.1';
+        $remoteAddr = (string)($this->server['REMOTE_ADDR'] ?? '127.0.0.1');
+        $trustedProxies = (array)Config::get('security.trusted_proxies', []);
+
+        if (empty($trustedProxies) || !$this->isIpTrusted($remoteAddr, $trustedProxies)) {
+            return $remoteAddr;
+        }
+
+        if (!empty($this->server['HTTP_CF_CONNECTING_IP'])) {
+            $cfIp = trim((string)$this->server['HTTP_CF_CONNECTING_IP']);
+            if (filter_var($cfIp, FILTER_VALIDATE_IP)) {
+                return $cfIp;
+            }
+        }
+
+        if (!empty($this->server['HTTP_X_FORWARDED_FOR'])) {
+            $chain = array_reverse(array_map('trim', explode(',', (string)$this->server['HTTP_X_FORWARDED_FOR'])));
+            foreach ($chain as $candidate) {
+                if (!filter_var($candidate, FILTER_VALIDATE_IP)) {
+                    continue;
+                }
+                if (!$this->isIpTrusted($candidate, $trustedProxies)) {
+                    return $candidate;
+                }
+            }
+        }
+
+        return $remoteAddr;
     }
 
-    public function input(?string $key = null, $default = null) {
+    public function getRawBody(): string {
+        if ($this->rawBody === null) {
+            $input = file_get_contents('php://input');
+            $this->rawBody = $input !== false ? $input : '';
+        }
+        return $this->rawBody;
+    }
+
+    public function input(?string $key = null, mixed $default = null): mixed {
         $all = $this->all();
         if ($key === null) {
             return $all;
@@ -84,21 +131,26 @@ class Request {
         return $all[$key] ?? $default;
     }
 
-    public function query(?string $key = null, $default = null) {
+    public function query(?string $key = null, mixed $default = null): mixed {
         if ($key === null) {
             return $this->get;
         }
         return $this->get[$key] ?? $default;
     }
 
-    public function post(?string $key = null, $default = null) {
+    public function post(?string $key = null, mixed $default = null): mixed {
         if ($key === null) {
             return $this->post;
         }
         return $this->post[$key] ?? $default;
     }
 
-    public function json(?string $key = null, $default = null) {
+    public function json(?string $key = null, mixed $default = null): mixed {
+        if ($this->json === null) {
+            $raw = $this->getRawBody();
+            $decoded = $raw !== '' ? json_decode($raw, true) : [];
+            $this->json = is_array($decoded) ? $decoded : [];
+        }
         if ($key === null) {
             return $this->json;
         }
@@ -106,7 +158,18 @@ class Request {
     }
 
     public function all(): array {
-        return array_merge($this->get, $this->post, $this->json);
+        return array_merge($this->get, $this->post, $this->json());
+    }
+
+    public function only(array $keys): array {
+        $all = $this->all();
+        $result = [];
+        foreach ($keys as $key) {
+            if (array_key_exists($key, $all)) {
+                $result[$key] = $all[$key];
+            }
+        }
+        return $result;
     }
 
     public function has(string $key): bool {
@@ -114,13 +177,19 @@ class Request {
         return isset($all[$key]) && $all[$key] !== '';
     }
 
-    public function header(string $key, $default = null) {
-        $headerKey = 'HTTP_' . strtoupper(str_replace('-', '_', $key));
-        return $this->server[$headerKey] ?? $default;
+    public function header(string $key, mixed $default = null): mixed {
+        $normalized = strtoupper(str_replace('-', '_', $key));
+        if (isset($this->server['HTTP_' . $normalized])) {
+            return $this->server['HTTP_' . $normalized];
+        }
+        if (in_array($normalized, ['CONTENT_TYPE', 'CONTENT_LENGTH', 'AUTHORIZATION'], true) && isset($this->server[$normalized])) {
+            return $this->server[$normalized];
+        }
+        return $default;
     }
 
     public function bearerToken(): ?string {
-        $header = $this->header('Authorization') ?? $this->server['HTTP_AUTHORIZATION'] ?? '';
+        $header = (string)($this->header('Authorization') ?? '');
         if (preg_match('/Bearer\s+(\S+)/i', $header, $matches)) {
             return $matches[1];
         }
@@ -128,74 +197,77 @@ class Request {
     }
 
     public function isJson(): bool {
-        $contentType = $this->server['CONTENT_TYPE'] ?? '';
-        $accept = $this->server['HTTP_ACCEPT'] ?? '';
+        $contentType = (string)($this->header('Content-Type') ?? '');
+        $accept = (string)($this->header('Accept') ?? '');
         return str_contains($contentType, 'application/json') || str_contains($accept, 'application/json');
     }
 
-    public function file(string $key) {
+    public function wantsJson(): bool {
+        return $this->isJson() || str_starts_with($this->uri(), '/api/');
+    }
+
+    public function file(string $key): mixed {
         return $this->files[$key] ?? null;
     }
 
-    public function validate(array $rules): array {
-        $data = $this->all();
-        $errors = [];
-        $validated = [];
-
-        foreach ($rules as $field => $fieldRules) {
-            $ruleList = is_string($fieldRules) ? explode('|', $fieldRules) : $fieldRules;
-            $val = $data[$field] ?? null;
-
-            foreach ($ruleList as $rule) {
-                $param = null;
-                if (str_contains($rule, ':')) {
-                    [$rule, $param] = explode(':', $rule, 2);
-                }
-
-                if ($rule === 'required' && ($val === null || $val === '')) {
-                    $errors[$field][] = "Kolom {$field} wajib diisi.";
-                }
-
-                if ($val !== null && $val !== '') {
-                    if ($rule === 'email' && !filter_var($val, FILTER_VALIDATE_EMAIL)) {
-                        $errors[$field][] = "Kolom {$field} harus berupa alamat email yang valid.";
-                    }
-                    if ($rule === 'numeric' && !is_numeric($val)) {
-                        $errors[$field][] = "Kolom {$field} harus berupa angka.";
-                    }
-                    if ($rule === 'min' && strlen((string)$val) < (int)$param) {
-                        $errors[$field][] = "Kolom {$field} minimal harus {$param} karakter.";
-                    }
-                    if ($rule === 'max' && strlen((string)$val) > (int)$param) {
-                        $errors[$field][] = "Kolom {$field} maksimal {$param} karakter.";
-                    }
-                }
-            }
-
-            if (!isset($errors[$field])) {
-                $validated[$field] = $val;
-            }
-        }
-
-        if (!empty($errors)) {
-            if ($this->isJson()) {
-                http_response_code(422);
-                header('Content-Type: application/json');
-                echo json_encode(['message' => 'Validasi gagal.', 'errors' => $errors]);
-                exit;
-            }
-
-            Session::flash('errors', $errors);
-            Session::flash('old', $data);
-            Response::redirect($_SERVER['HTTP_REFERER'] ?? '/');
-            exit;
-        }
-
-        return $validated;
+    public function setAttribute(string $key, mixed $value): self {
+        $this->attributes[$key] = $value;
+        return $this;
     }
 
-    // Static proxies for backward compatibility and clean syntax
-    public static function __callStatic($method, $args) {
+    public function attribute(string $key, mixed $default = null): mixed {
+        return $this->attributes[$key] ?? $default;
+    }
+
+    public function validate(array $rules, array $messages = []): array {
+        return Validator::make($this->all(), $rules, $messages);
+    }
+
+    private function isIpTrusted(string $ip, array $trusted): bool {
+        if (in_array('*', $trusted, true)) {
+            return true;
+        }
+        foreach ($trusted as $range) {
+            if (!is_string($range) || $range === '') {
+                continue;
+            }
+            if ($ip === $range) {
+                return true;
+            }
+            if (str_contains($range, '/') && $this->ipInCidr($ip, $range)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function ipInCidr(string $ip, string $cidr): bool {
+        [$subnet, $bitsStr] = explode('/', $cidr, 2);
+        $ipBin = @inet_pton($ip);
+        $subBin = @inet_pton($subnet);
+        if ($ipBin === false || $subBin === false || strlen($ipBin) !== strlen($subBin)) {
+            return false;
+        }
+
+        $bits = (int)$bitsStr;
+        $maxBits = strlen($ipBin) * 8;
+        if ($bits < 0 || $bits > $maxBits) {
+            return false;
+        }
+
+        $bytes = intdiv($bits, 8);
+        $rem = $bits % 8;
+        if ($bytes > 0 && substr($ipBin, 0, $bytes) !== substr($subBin, 0, $bytes)) {
+            return false;
+        }
+        if ($rem > 0) {
+            $mask = (~((1 << (8 - $rem)) - 1)) & 0xFF;
+            return (ord($ipBin[$bytes]) & $mask) === (ord($subBin[$bytes]) & $mask);
+        }
+        return true;
+    }
+
+    public static function __callStatic(string $method, array $args): mixed {
         $instance = self::capture();
         return $instance->$method(...$args);
     }

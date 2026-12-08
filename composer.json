@@ -1,6 +1,15 @@
 {
   "name": "kyro/framework",
-  "description": "Kyro PHP Framework - Fast, elegant and lightweight PHP MVC Framework",
+  "description": "Kyro PHP Framework - Fast, lightweight, enterprise-ready PHP 8.2+ MVC Framework",
+  "type": "project",
+  "license": "MIT",
+  "require": {
+    "php": ">=8.2",
+    "ext-json": "*",
+    "ext-mbstring": "*",
+    "ext-openssl": "*",
+    "ext-pdo": "*"
+  },
   "autoload": {
     "psr-4": {
       "App\\": "app/",
@@ -9,5 +18,14 @@
     "files": [
       "core/helpers.php"
     ]
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Tests\\": "tests/"
+    }
+  },
+  "config": {
+    "optimize-autoloader": true,
+    "sort-packages": true
   }
 }

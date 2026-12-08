@@ -1,14 +1,12 @@
 <?php
 
-use Core\Router;
+declare(strict_types=1);
+
+use App\Controllers\ApiController;
 use App\Controllers\HomeController;
+use Core\Router;
 
 Router::get('/', [HomeController::class, 'index'])->name('home');
-
-Router::get('/hello', function () {
-    return "Hello from Kyro Framework! 🚀";
-});
-
-Router::get('/hello/{name}', function ($name) {
-    return "Halo, " . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . "! Selamat datang di Kyro Framework.";
-});
+Router::get('/hello', [HomeController::class, 'hello'])->name('hello');
+Router::get('/hello/{name}', [HomeController::class, 'hello'])->name('hello.name');
+Router::get('/health', [ApiController::class, 'health'])->name('health');

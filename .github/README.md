@@ -1,215 +1,191 @@
+<h1 align="center">Kyro PHP Framework</h1>
 <p align="center">
-  <h1 align="center">⚡ Kyro PHP Framework</h1>
-  <p align="center">
-    <strong>Framework PHP modern, ringan (lightweight), cepat, dan elegan dengan pola arsitektur MVC.</strong>
-  </p>
+  <strong>Framework PHP 8.2+ berarsitektur MVC yang ringan, terstruktur, dan siap untuk beban kerja perusahaan tanpa ketergantungan paket eksternal wajib.</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/PHP-8.2%2B-777BB4?style=flat-square&logo=php&logoColor=white" alt="PHP Version">
-  <img src="https://img.shields.io/badge/Architecture-MVC-6366F1?style=flat-square" alt="MVC Architecture">
-  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/Version-1.0.0-blue?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/PHP-8.2%2B-1d4ed8?style=flat-square" alt="PHP 8.2+">
+  <img src="https://img.shields.io/badge/Architecture-MVC-111317?style=flat-square" alt="MVC Architecture">
+  <img src="https://img.shields.io/badge/Version-2.0.0-15803d?style=flat-square" alt="Version 2.0.0">
+  <img src="https://img.shields.io/badge/License-MIT-4b5260?style=flat-square" alt="MIT License">
 </p>
 
 ---
 
-## 📖 Tentang Kyro
+## Ringkasan Arsitektur
 
-**Kyro** adalah framework PHP yang dirancang untuk pengembang yang menginginkan kesederhanaan, performa tinggi, dan struktur kode yang bersih tanpa *overhead* dependensi yang berat. Kyro menghadirkan pengalaman pengembangan modern seperti Laravel namun dengan bobot yang jauh lebih ringan dan instan untuk dijalankan.
+**Kyro** memisahkan inti framework pada modul-modul dalam (`deep modules`) di direktori [core/](../core/) agar tim dapat mengontrol performa, keamanan, dan jejak memori secara penuh. Framework ini berjalan langsung menggunakan [Core\Autoloader](../core/Autoloader.php) bawaan maupun Composer, tanpa mengorbankan pola pengembangan modern seperti Dependency Injection, ORM dengan eager loading, migrasi lintas driver, maupun observabilitas terstruktur.
 
----
+## Kemampuan Inti
 
-## ✨ Fitur Utama
-
-- 🚀 **Routing Dinamis & Ekspresif**: Mendukung seluruh method HTTP (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `ANY`), parameter regex dinamis (`/users/{id}`), route grouping (prefix & middleware), serta named routes.
-- 🗄️ **Active Record ORM & Query Builder**: Query builder fluent yang aman dari SQL Injection via PDO Prepared Statements, mendukung MySQL, SQLite, dan PostgreSQL.
-- 🛡️ **Keamanan Terintegrasi**: Proteksi CSRF otomatis pada form web, enkripsi/hashing password Bcrypt, dan sanitasi input.
-- 📦 **HTTP Request & Response Modern**: Deteksi otomatis JSON payload (`php://input`), validasi form terintegrasi, penanganan upload file, dan fluent response builder (`json`, `view`, `redirect`, `download`).
-- 🔄 **Pipeline Middleware**: Eksekusi middleware sebelum dan sesudah controller terpanggil (termasuk bawaan `CorsMiddleware` dan `CsrfMiddleware`).
-- 🛠️ **Kyro CLI Power Tool**: Alat bantu CLI mandiri untuk generator controller, model, migration, middleware, migrasi database, inspeksi rute, dan development server lokal.
-- 🐞 **Modern Developer Debugger**: Halaman error debug modern bertema gelap saat mode pengembangan aktif, menampilkan cuplikan kode tempat error terjadi secara interaktif.
-- 🎨 **Minimalist & Clean Welcome Page**: Halaman beranda bawaan yang bersih, rapi, dan otomatis mendukung mode terang & gelap (*Light/Dark mode*).
-
----
-
-## 📋 Persyaratan Sistem
-
-- PHP >= 8.2
-- Ekstensi PHP PDO (MySQL, SQLite, atau PgSQL)
-- Composer
+- **DI Container & Boot Kompilasi**: [Container](../core/Container.php) mendukung binding singleton, alias, autowiring dengan cache metadata refleksi, dan deteksi dependensi siklik. Perintah `php kyro optimize` mengkompilasi `config`, tabel `routes`, dan `classmap` PSR-4 agar siap dibaca OPcache.
+- **Router Statis O(1) & Dinamis Terindeks**: [Router](../core/Router.php) menyimpan rute statis dalam tabel hash O(1) dan mengelompokkan rute dinamis berdasarkan segmen awal. Mendukung constraint regex inline (`{id:\d+}`), `resource()`, `apiResource()`, `fallback()`, respons `405` dengan header `Allow`, alias middleware, dan parameter middleware (`role:admin,auditor`).
+- **Keamanan & Isolasi HTTP**:
+  - [Request](../core/Request.php): Pembacaan JSON payload secara lazy, whitelist `_method` (`PUT`, `PATCH`, `DELETE`), dan resolusi `ip()` yang hanya mempercayai header proxy dari daftar CIDR `TRUSTED_PROXIES`.
+  - [Response](../core/Response.php): Perlindungan injeksi header CRLF, streaming unduhan tanpa `exit()`, dan dukungan cookie `HttpOnly`/`SameSite`.
+  - [Validator](../core/Validator.php): Validasi UTF-8 dengan pelemparan [ValidationException](../core/Exceptions/ValidationException.php) melalui pipeline middleware sehingga header CORS, security, dan `X-Request-ID` tetap terjaga.
+  - Kriptografi & Akses: Hashing `Argon2id` (fallback `Bcrypt`) pada [Hash](../core/Hash.php), enkripsi `AES-256-GCM` pada [Crypto](../core/Crypto.php), JWT `HS256` pada [Jwt](../core/Jwt.php), guard sesi/token pada [Auth](../core/Auth.php), proteksi [Csrf](../core/Csrf.php), pembatasan laju request pada [RateLimiter](../core/RateLimiter.php), serta [SecurityHeadersMiddleware](../core/Middlewares/SecurityHeadersMiddleware.php).
+- **Database, Active Record ORM, & Migrasi Lintas Driver**: [QueryBuilder](../core/QueryBuilder.php) memvalidasi operator, arah urut, dan melakukan quoting identifier sesuai driver (`mysql`, `sqlite`, `pgsql`). [Database](../core/Database.php) mendukung transaksi bertingkat berbasis `SAVEPOINT`. [Model](../core/Model.php) menyediakan `$hidden`, `$casts`, dirty tracking, soft deletes, dan relasi anti-N+1 via `with()`. [Schema](../core/Database/Schema.php) dan [Migrator](../core/Database/Migrator.php) mengelola skema serta riwayat batch migrasi secara idempoten.
+- **Observabilitas, Cache Atomik, Events, & Queue**: [Logger](../core/Logger.php) meredaksi kunci sensitif (`password`, `token`, `secret`, `api_key`) dalam format harian, JSON, atau `stderr`. [Cache](../core/Cache.php) mendukung driver `array`, `file` (penulisan atomik via `rename()`), dan `apcu`. [Queue](../core/Queue.php) mendukung driver `sync` dan `database` dengan retry dan tabel `failed_jobs`.
+- **Diagnostik Runtime & Test Runner Mandiri**: Tersedia endpoint `/api/health` untuk probe readiness dan `php kyro test` yang menjalankan seluruh unit dan integrasi test dengan SQLite in-memory.
 
 ---
 
-## 🚀 Panduan Instalasi Cepat
-
-### 1. Clone Repositori
-```bash
-git clone https://github.com/username/kyro-framework.git
-cd kyro-framework
-```
-
-### 2. Pasang Dependensi
-```bash
-composer install
-```
-
-### 3. Konfigurasi Environment
-Salin file `.env.example` menjadi `.env`:
-```bash
-cp .env.example .env
-```
-Sesuaikan konfigurasi database Anda di dalam file `.env`:
-```env
-APP_NAME=Kyro
-APP_ENV=local
-APP_DEBUG=true
-APP_URL=http://localhost:8000
-
-DB_CONNECTION=mysql
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_NAME=kyro
-DB_USER=root
-DB_PASS=
-```
-
-### 4. Buat Kunci Aplikasi (*Application Key*)
-```bash
-php kyro key:generate
-```
-
-### 5. Jalankan Migrasi Database
-```bash
-php kyro migrate
-```
-
-### 6. Jalankan Server Lokal
-```bash
-php kyro serve
-```
-Buka browser Anda dan kunjungi **`http://localhost:8000`** 🎉
-
----
-
-## 📂 Struktur Direktori
+## Struktur Direktori
 
 ```text
-kyro-framework/
+kyro/
 ├── app/
-│   ├── Controllers/       # Controller logika aplikasi
-│   ├── Middlewares/       # Middleware kustom aplikasi
-│   ├── Models/            # Model Active Record
-│   └── Views/             # Template tampilan HTML / View
-├── config/
-│   ├── app.php            # Konfigurasi aplikasi & timezone
-│   ├── database.php       # Konfigurasi koneksi database
-│   └── session.php        # Konfigurasi sesi & cookie
-├── core/                  # Core engine Kyro Framework
+│   ├── Controllers/       # Controller Web dan REST API
+│   ├── Middlewares/       # Middleware aplikasi (contoh: RoleMiddleware)
+│   ├── Models/            # Model Active Record (User, Product)
+│   └── Views/             # Templat view HTML dan halaman error
+├── config/                # Konfigurasi app, database, security, cors, cache, queue, logging, session
+├── core/                  # Engine inti framework (App, Container, Router, ORM, Security, Queue, Logger)
 ├── database/
-│   └── migrations/        # Berkas migrasi skema tabel
-├── public/                # Web root publik (index.php, aset)
-├── routes/
-│   ├── api.php            # Rute REST API (prefix otomatis: /api)
-│   └── web.php            # Rute Web aplikasi
-├── storage/               # Penyimpanan log & berkas cache
-├── .env                   # Pengaturan variabel environment
-├── composer.json          # Autoloading & metadata paket
-└── kyro                   # Entrypoint Kyro CLI
+│   └── migrations/        # Migrasi skema lintas driver berbasis Schema & Blueprint
+├── public/                # Web root publik (index.php)
+├── routes/                # Definisi rute web.php dan api.php
+├── storage/               # Direktori log, cache kompilasi, dan cache data
+├── tests/                 # Test runner mandiri dan unit/integrasi test
+├── .env.example           # Templat variabel environment
+├── composer.json          # Metadata paket dan autoload PSR-4
+├── DESIGN.md              # Dokumentasi sistem desain dan token CSS 3 lapis
+├── PRODUCT.md             # Ringkasan tujuan produk dan permukaan antarmuka
+└── kyro                   # CLI entrypoint
 ```
 
 ---
 
-## 💻 Contoh Penggunaan
+## Instalasi Cepat
 
-### 1. Routing (`routes/web.php` & `routes/api.php`)
+```bash
+git clone https://github.com/ariski254/Kyro-Framework.git kyro
+cd kyro
+cp .env.example .env
+php kyro key:generate
+php kyro migrate
+php kyro test
+php kyro serve
+```
+
+Untuk panduan langkah demi langkah konfigurasi `.env` dan daftar lengkap perintah CLI, lihat [README.md](../README.md).
+
+---
+
+## Contoh Penggunaan
+
+### 1. Routing dan Middleware (`routes/web.php` & `routes/api.php`)
 
 ```php
+use App\Controllers\ApiController;
+use App\Controllers\ProductController;
 use Core\Router;
-use App\Controllers\UserController;
-use App\Middlewares\AuthMiddleware;
 
-// Rute Dasar
-Router::get('/', [HomeController::class, 'index'])->name('home');
+// Rute dengan constraint regex inline dan nama rute
+Router::get('/user/{id:\d+}', [ApiController::class, 'user'])->name('api.user');
 
-// Rute dengan Parameter Dinamis
-Router::get('/users/{id}', [UserController::class, 'show'])->name('users.show');
+// Rute CRUD REST API otomatis
+Router::apiResource('/products', ProductController::class);
 
-// Route Group dengan Prefix dan Middleware
-Router::group(['prefix' => '/admin', 'middleware' => [AuthMiddleware::class]], function () {
-    Router::get('/dashboard', [AdminController::class, 'dashboard']);
-    Router::post('/settings', [AdminController::class, 'saveSettings']);
+// Route group dengan proteksi JWT/Auth, RBAC role, dan rate limit (60 req/menit)
+Router::group(['prefix' => '/admin', 'middleware' => ['auth', 'role:admin,auditor', 'throttle:60,1']], function (): void {
+    Router::get('/health', [ApiController::class, 'health']);
 });
 ```
 
-### 2. Controller (`app/Controllers/UserController.php`)
+### 2. Controller dan Validasi (`app/Controllers/ProductController.php`)
 
 ```php
 namespace App\Controllers;
 
+use App\Models\Product;
 use Core\Controller;
 use Core\Response;
-use App\Models\User;
 
-class UserController extends Controller {
-    public function show($id): Response {
-        $user = User::find($id);
-
-        if (!$user) {
-            return $this->json(['error' => 'User tidak ditemukan'], 404);
-        }
-
-        return $this->view('users.profile', ['user' => $user]);
-    }
-
+class ProductController extends Controller {
     public function store(): Response {
-        // Validasi form otomatis
         $data = $this->validate([
-            'name' => 'required|min:3',
-            'email' => 'required|email',
+            'name' => 'required|string|min:3|max:120',
+            'sku' => 'required|alpha_dash|unique:products,sku',
+            'price' => 'required|numeric|min:0',
+            'stock' => 'required|integer|min:0',
         ]);
 
-        $user = User::create($data);
-
-        return $this->json(['message' => 'User berhasil dibuat', 'data' => $user], 201);
+        $product = Product::create($data);
+        return $this->json(['data' => $product], 201);
     }
 }
 ```
 
-### 3. Active Record Model & Query Builder (`app/Models/User.php`)
+### 3. Model ORM, Eager Loading, & Transaksi
 
 ```php
-namespace App\Models;
+use App\Models\User;
+use Core\Database;
 
-use Core\Model;
+// Mengambil data terpaginasi dengan eager loading untuk menghindari query N+1
+$users = User::with(['orders'])->where('role', '=', 'member')->orderBy('id', 'DESC')->paginate(15, 1);
 
-class User extends Model {
-    protected ?string $table = 'users';
+// Transaksi atomik dengan dukungan nested savepoint
+Database::transaction(function (): void {
+    $user = User::create([
+        'name' => 'Rina',
+        'email' => 'rina@company.example',
+        'password' => \Core\Hash::make('sandi-kuat-123'),
+        'role' => 'member',
+    ]);
+});
+```
 
-    protected array $fillable = [
-        'name', 'email', 'password'
-    ];
+### 4. Migrasi Lintas Driver (`Core\Database\Schema`)
+
+```php
+use Core\Database\Blueprint;
+use Core\Database\Schema;
+use Core\Migration;
+
+class CreateInvoicesTable extends Migration {
+    public function up(): void {
+        Schema::create('invoices', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('user_id')->constrained('users');
+            $table->string('number')->unique();
+            $table->decimal('amount', 12, 2)->default(0);
+            $table->timestamps();
+            $table->softDeletes();
+        });
+    }
+
+    public function down(): void {
+        $this->dropTableIfExists('invoices');
+    }
 }
+```
+
+### 5. Auth JWT, Enkripsi, Cache, & Antrean Background
+
+```php
+use Core\Cache;
+use Core\Crypto;
+use Core\Jwt;
+use Core\Queue;
+
+// Token API HS256 berbatas waktu (3600 detik)
+$token = Jwt::encode(['sub' => 1, 'role' => 'admin'], 3600);
+$claims = Jwt::decode($token);
+
+// Enkripsi terautentikasi AES-256-GCM
+$sealed = Crypto::encrypt(['tenant_id' => 42]);
+$plain = Crypto::decrypt($sealed);
+
+// Cache atomik dan job background
+$summary = Cache::remember('daily_summary', 300, fn () => ['total' => 12]);
+Queue::push(\App\Jobs\GenerateReportJob::class, ['date' => date('Y-m-d')]);
 ```
 
 ---
 
-## 🛠️ Panduan Perintah Kyro CLI
+## Lisensi
 
-| Perintah | Keterangan |
-|---|---|
-| `php kyro serve` | Menjalankan local development server (`http://localhost:8000`). Opsi: `--port=8080` `--host=0.0.0.0` |
-| `php kyro route:list` | Menampilkan tabel rapi dari semua rute terdaftar beserta method, URI, action, dan middleware |
-| `php kyro key:generate` | Membuat kunci acak aman `APP_KEY` dan memperbarui file `.env` |
-| `php kyro migrate` | Menjalankan seluruh berkas migrasi pada folder `database/migrations` |
-| `php kyro make:controller <Name>` | Membuat controller baru. Tambahkan opsi `--resource` untuk metode CRUD lengkap |
-| `php kyro make:model <Name> [-m]` | Membuat model Active Record. Tambahkan opsi `-m` untuk membuat migrasi sekaligus |
-| `php kyro make:middleware <Name>` | Membuat middleware pipeline baru di `app/Middlewares` |
-| `php kyro make:migration <Name>` | Membuat berkas skema migrasi baru dengan timestamp |
-| `php kyro make:view <Name>` | Membuat template view baru di `app/Views` |
-
----
-
-## 📄 Lisensi
-
-Kyro Framework adalah perangkat lunak sumber terbuka di bawah lisensi [MIT License](LICENSE).
+Dirilis di bawah lisensi [MIT License](../LICENSE).

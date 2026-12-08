@@ -1,15 +1,21 @@
 <?php
 
+declare(strict_types=1);
+
+use Core\Database\Blueprint;
+use Core\Database\Schema;
 use Core\Migration;
 
 class CreateProductsTable extends Migration {
     public function up(): void {
-        $sql = "CREATE TABLE IF NOT EXISTS products (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;";
-
-        $this->execute($sql);
+        Schema::create('products', function (Blueprint $table): void {
+            $table->id();
+            $table->string('name');
+            $table->string('sku')->unique();
+            $table->decimal('price', 12, 2)->default(0);
+            $table->integer('stock')->default(0);
+            $table->timestamps();
+        });
     }
 
     public function down(): void {
